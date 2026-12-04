@@ -1,26 +1,33 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_now.h>
 #include <DHT.h>
-#include <Firebase_ESP_Client.h>
-
-// ไลบรารีสำหรับปิดระบบตัดไฟตก (Brownout Detector)
-#include "soc/soc.h"
-#include "soc/rtc_cntl_reg.h"
-
-// โหลดไฟล์เสริมของไลบรารี Firebase และไฟล์รหัสผ่าน
-#include "addons/TokenHelper.h"
-#include "addons/RTDBHelper.h"
-#include "secrets.h"
 
 // ==========================================
-// 1. กำหนดขา GPIO และตั้งค่าเซนเซอร์
+// 1. กำหนดขา GPIO
 // ==========================================
 #define PIR_PIN   27  // Digital Input สำหรับ PIR
 #define LDR_PIN   32  // Analog Input (ADC1) สำหรับ LDR
 #define DHT_PIN   18  // Digital สำหรับ DHT11
-#define DHT_TYPE  DHT11
 
+// ==========================================
+// 2. ตั้งค่าเซนเซอร์และตัวแปรเวลา
+// ==========================================
+#define DHT_TYPE DHT11
 DHT dht(DHT_PIN, DHT_TYPE);
+
+// ==========================================
+// 2. ตั้งค่า ESP-NOW (ส่งไปหา Node 2)
+// ==========================================
+// ใส่ MAC Address ของ Node 2 (ดูจาก Serial Monitor ของ Node 2 ตอนบูต: NODE2_MAC:...)
+uint8_t node2MacAddress[] = {0x80, 0xB5, 0x4E, 0xC3, 0x14, 0xD0};
+
+typedef struct __attribute__((packed)) {
+  int32_t pir;
+  float ldr_percent;
+  float temp;
+  float hum;
+} Node1Packet;
 
 // ตัวแปรสำหรับ Firebase
 FirebaseData fbdo;
@@ -28,13 +35,9 @@ FirebaseAuth auth;
 FirebaseConfig config;
 
 unsigned long previousMillis = 0;
-const long interval = 2000; // อ่านและส่งค่าทุกๆ 2 วินาที
-bool signupOK = false;
+const long interval = 2000; // อ่านค่าทุกๆ 2 วินาที
 
 void setup() {
-  // ปิดระบบแจ้งเตือนไฟตกชั่วคราว เป็นคำสั่งแรกสุด
-  WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
-
   Serial.begin(115200);
   pinMode(PIR_PIN, INPUT);
   dht.begin();
@@ -53,7 +56,23 @@ void setup() {
   Serial.print("Connected with IP: ");
   Serial.println(WiFi.localIP());
 
-  // 2. ตั้งค่า Firebase
+  // 2. ตั้งค่า ESP-NOW (ทำหลังต่อ Wi-Fi เพื่อให้ใช้ Channel เดียวกับ Router)
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("Error initializing ESP-NOW");
+  } else {
+    esp_now_peer_info_t peerInfo = {};
+    memcpy(peerInfo.peer_addr, node2MacAddress, 6);
+    peerInfo.channel = 0; // ใช้ Channel เดียวกับ Wi-Fi STA ที่เกาะอยู่
+    peerInfo.encrypt = false;
+
+    if (esp_now_add_peer(&peerInfo) != ESP_OK) {
+      Serial.println("Failed to add ESP-NOW peer");
+    } else {
+      Serial.println("ESP-NOW Peer Added!");
+    }
+  }
+
+  // 3. ตั้งค่า Firebase
   config.api_key = API_KEY;
   config.database_url = DATABASE_URL;
 
@@ -69,7 +88,7 @@ void setup() {
   Firebase.begin(&config, &auth);
   Firebase.reconnectWiFi(true);
 
-  Serial.println("System Initialized: Reading PIR, LDR, DHT11 & Sending to Firebase...");
+  Serial.println("System Initialized: Reading PIR, LDR, DHT11 & Sending to ESP-NOW + Firebase...");
   Serial.println("------------------------------------------------------------------");
 }
 
@@ -80,9 +99,9 @@ void loop() {
   if (currentMillis - previousMillis >= interval) {
     previousMillis = currentMillis;
 
-    // แก้ไขสมการคำนวณค่าแสงให้ถูกต้อง
+    // คำนวณค่าแสง
     int ldrRaw = analogRead(LDR_PIN);
-    int ldrInverted = 4095 - ldrRaw; 
+    int ldrInverted = 4095 - ldrRaw;
     float lightPercent = (ldrInverted / 4095.0) * 100.0;
 
     // อ่านค่าความชื้นและอุณหภูมิ
@@ -91,7 +110,7 @@ void loop() {
 
     if (isnan(humidity) || isnan(temperature)) {
       Serial.println("[ERROR] Failed to read from DHT11 sensor!");
-      return; 
+      return;
     }
 
     // แสดงผลออกทาง Serial Monitor
@@ -102,7 +121,21 @@ void loop() {
                   temperature,
                   humidity);
 
-    // 3. ส่งข้อมูลขึ้น Firebase Realtime Database
+    // ส่งข้อมูลผ่าน ESP-NOW ไปยัง Node 2
+    Node1Packet pkt;
+    pkt.pir = pirState;
+    pkt.ldr_percent = round(lightPercent * 10) / 10.0f;
+    pkt.temp = round(temperature * 100) / 100.0f;
+    pkt.hum = round(humidity * 100) / 100.0f;
+
+    esp_err_t espNowRes = esp_now_send(node2MacAddress, (uint8_t *)&pkt, sizeof(pkt));
+    if (espNowRes == ESP_OK) {
+      Serial.println(" -> [ESP-NOW] Sent to Node 2!");
+    } else {
+      Serial.printf(" -> [ESP-NOW ERROR] code=%d\n", espNowRes);
+    }
+
+    // ส่งข้อมูลขึ้น Firebase Realtime Database
     if (Firebase.ready() && signupOK) {
       FirebaseJson json;
       json.set("pir", pirState);
