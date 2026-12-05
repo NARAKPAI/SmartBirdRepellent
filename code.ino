@@ -2,24 +2,30 @@
 #include <WiFi.h>
 #include <esp_now.h>
 #include <DHT.h>
+#include <Firebase_ESP_Client.h>
+
+// ไลบรารีสำหรับปิดระบบตัดไฟตก (Brownout Detector)
+#include "soc/soc.h"
+#include "soc/rtc_cntl_reg.h"
+
+// โหลดไฟล์เสริมของไลบรารี Firebase และไฟล์รหัสผ่าน
+#include "addons/TokenHelper.h"
+#include "addons/RTDBHelper.h"
+#include "secrets.h"
 
 // ==========================================
-// 1. กำหนดขา GPIO
+// 1. กำหนดขา GPIO และตั้งค่าเซนเซอร์
 // ==========================================
 #define PIR_PIN   27  // Digital Input สำหรับ PIR
 #define LDR_PIN   32  // Analog Input (ADC1) สำหรับ LDR
 #define DHT_PIN   18  // Digital สำหรับ DHT11
+#define DHT_TYPE  DHT11
 
-// ==========================================
-// 2. ตั้งค่าเซนเซอร์และตัวแปรเวลา
-// ==========================================
-#define DHT_TYPE DHT11
 DHT dht(DHT_PIN, DHT_TYPE);
 
 // ==========================================
 // 2. ตั้งค่า ESP-NOW (ส่งไปหา Node 2)
 // ==========================================
-// ใส่ MAC Address ของ Node 2 (ดูจาก Serial Monitor ของ Node 2 ตอนบูต: NODE2_MAC:...)
 uint8_t node2MacAddress[] = {0x80, 0xB5, 0x4E, 0xC3, 0x14, 0xD0};
 
 typedef struct __attribute__((packed)) {
@@ -35,16 +41,22 @@ FirebaseAuth auth;
 FirebaseConfig config;
 
 unsigned long previousMillis = 0;
-const long interval = 2000; // อ่านค่าทุกๆ 2 วินาที
+const long interval = 2000; // อ่านและส่งค่าทุกๆ 2 วินาที
+bool signupOK = false;
 
 void setup() {
+  // ปิดระบบแจ้งเตือนไฟตกเป็นคำสั่งแรกสุด ก่อนเปิดใช้งาน Wi-Fi
+  WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
+
   Serial.begin(115200);
+  delay(500); // รอให้แรงดันไฟเลี้ยงนิ่ง
+
   pinMode(PIR_PIN, INPUT);
   dht.begin();
 
-  // 1. ตั้งโหมดและลดกำลังส่งก่อนเชื่อมต่อ Wi-Fi
+  // 1. ตั้งโหมดและลดกำลังส่ง Wi-Fi เพื่อลดกระแสกระชาก
   WiFi.mode(WIFI_STA);
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  WiFi.setTxPower(WIFI_POWER_5dBm);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
   Serial.print("Connecting to Wi-Fi");
