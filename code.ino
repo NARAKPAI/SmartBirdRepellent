@@ -41,7 +41,9 @@ FirebaseAuth auth;
 FirebaseConfig config;
 
 unsigned long previousMillis = 0;
-const long interval = 2000; // อ่านและส่งค่าทุกๆ 2 วินาที
+const long interval = 2000; // อ่านเซนเซอร์และส่ง ESP-NOW ทุกๆ 2 วินาที
+unsigned long previousFirebaseMillis = 0;
+const long firebaseInterval = 5000; // ส่งขึ้น Firebase ทุกๆ 5 วินาที (ลดภาระ Wi-Fi)
 bool signupOK = false;
 
 void setup() {
@@ -54,9 +56,9 @@ void setup() {
   pinMode(PIR_PIN, INPUT);
   dht.begin();
 
-  // 1. ตั้งโหมดและลดกำลังส่ง Wi-Fi เพื่อลดกระแสกระชาก
+  // 1. ตั้งโหมดและปรับกำลังส่ง Wi-Fi ให้พอดี (15dBm เสถียรกว่า 5dBm และไม่ดึงกระแสสูงสุดเท่า 19.5dBm)
   WiFi.mode(WIFI_STA);
-  WiFi.setTxPower(WIFI_POWER_5dBm);
+  WiFi.setTxPower(WIFI_POWER_15dBm);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
   Serial.print("Connecting to Wi-Fi");
@@ -66,7 +68,8 @@ void setup() {
   }
   Serial.println();
   Serial.print("Connected with IP: ");
-  Serial.println(WiFi.localIP());
+  Serial.print(WiFi.localIP());
+  Serial.printf(" | RSSI: %d dBm\n", WiFi.RSSI());
 
   // 2. ตั้งค่า ESP-NOW (ทำหลังต่อ Wi-Fi เพื่อให้ใช้ Channel เดียวกับ Router)
   if (esp_now_init() != ESP_OK) {
@@ -147,8 +150,11 @@ void loop() {
       Serial.printf(" -> [ESP-NOW ERROR] code=%d\n", espNowRes);
     }
 
-    // ส่งข้อมูลขึ้น Firebase Realtime Database
-    if (Firebase.ready() && signupOK) {
+    // ส่งข้อมูลขึ้น Firebase Realtime Database (ทุกๆ 5 วินาที แบบ Async ไม่ต้องรออ่าน payload กลับ)
+    if (WiFi.status() == WL_CONNECTED && Firebase.ready() && signupOK &&
+        (currentMillis - previousFirebaseMillis >= firebaseInterval)) {
+      previousFirebaseMillis = currentMillis;
+
       FirebaseJson json;
       json.set("pir", pirState);
       json.set("ldr_raw", ldrInverted);
@@ -156,7 +162,7 @@ void loop() {
       json.set("temp", round(temperature * 100) / 100.0);
       json.set("hum", round(humidity * 100) / 100.0);
 
-      if (Firebase.RTDB.setJSON(&fbdo, "/live_status/Node_01", &json)) {
+      if (Firebase.RTDB.setJSONAsync(&fbdo, "/live_status/Node_01", &json)) {
         Serial.println(" -> [Firebase] Data sent successfully!");
       } else {
         Serial.printf(" -> [Firebase ERROR] %s\n", fbdo.errorReason().c_str());
