@@ -40,11 +40,65 @@ FirebaseData fbdo;
 FirebaseAuth auth;
 FirebaseConfig config;
 
-unsigned long previousMillis = 0;
-const long interval = 2000; // อ่านเซนเซอร์และส่ง ESP-NOW ทุกๆ 2 วินาที
+// โครงสร้างข้อมูลส่งเข้าคิวไปยัง Task ของ Firebase (ทำงานแยกแบบไม่บล็อก loop)
+typedef struct {
+  int32_t pir;
+  int32_t ldr_raw;
+  float ldr_percent;
+  float temp;
+  float hum;
+} FirebasePayload;
+
+QueueHandle_t firebaseQueue = nullptr;
+
+// ค่าหน่วงเวลา (หน่วยเป็นมิลลิวินาที)
+const unsigned long dhtInterval = 2000;      // DHT11 อ่านได้เร็วสุดทุก ~2 วินาที
+const unsigned long espNowInterval = 2000;   // ส่ง ESP-NOW ปกติทุก 2 วินาที (และส่งทันทีเมื่อ PIR เปลี่ยน)
+const unsigned long firebaseInterval = 1000; // ส่ง Firebase ปกติทุก 1 วินาที (และส่งทันทีเมื่อ PIR เปลี่ยน)
+const unsigned long pirCooldownMs = 300;     // กันส่งถี่เกินไปหาก PIR สลับสถานะรัวๆ
+
+unsigned long previousDhtMillis = 0;
+unsigned long previousEspNowMillis = 0;
 unsigned long previousFirebaseMillis = 0;
-const long firebaseInterval = 5000; // ส่งขึ้น Firebase ทุกๆ 5 วินาที (ลดภาระ Wi-Fi)
+unsigned long lastPirTriggerMillis = 0;
+
+int lastPirState = -1;
+float lastTemp = 0.0f;
+float lastHum = 0.0f;
+bool firstDhtRead = true;
 bool signupOK = false;
+
+// ==========================================
+// Task แยกสำหรับส่งข้อมูลขึ้น Firebase (ไม่บล็อกเซนเซอร์และ ESP-NOW)
+// ==========================================
+void firebaseTask(void *pvParameters) {
+  FirebasePayload payload;
+  FirebaseJson json;
+
+  for (;;) {
+    // รอรับข้อมูลล่าสุดจากคิว (ตื่นทุก 100ms เพื่อให้ Firebase.ready() รีเฟรช Token ได้ต่อเนื่อง)
+    if (xQueueReceive(firebaseQueue, &payload, pdMS_TO_TICKS(100)) == pdTRUE) {
+      if (WiFi.status() == WL_CONNECTED && signupOK && Firebase.ready()) {
+        json.set("pir", payload.pir);
+        json.set("ldr_raw", payload.ldr_raw);
+        json.set("ldr_percent", round(payload.ldr_percent * 10) / 10.0);
+        json.set("temp", round(payload.temp * 100) / 100.0);
+        json.set("hum", round(payload.hum * 100) / 100.0);
+
+        if (Firebase.RTDB.setJSONAsync(&fbdo, "/live_status/Node_01", &json)) {
+          Serial.println(" -> [Firebase] Data sent successfully!");
+        } else {
+          Serial.printf(" -> [Firebase ERROR] %s\n", fbdo.errorReason().c_str());
+        }
+      }
+    } else {
+      // เรียก Firebase.ready() เป็นระยะเพื่อจัดการ Token อัตโนมัติ
+      if (WiFi.status() == WL_CONNECTED && signupOK) {
+        Firebase.ready();
+      }
+    }
+  }
+}
 
 void setup() {
   // ปิดระบบแจ้งเตือนไฟตกเป็นคำสั่งแรกสุด ก่อนเปิดใช้งาน Wi-Fi
@@ -56,8 +110,9 @@ void setup() {
   pinMode(PIR_PIN, INPUT);
   dht.begin();
 
-  // 1. ตั้งโหมดและปรับกำลังส่ง Wi-Fi ให้พอดี (15dBm เสถียรกว่า 5dBm และไม่ดึงกระแสสูงสุดเท่า 19.5dBm)
+  // 1. ตั้งโหมด Wi-Fi, ปิดโหมดประหยัดพลังงาน (ลด latency ลงมาก) และคุมกำลังส่งที่ 15dBm
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
   WiFi.setTxPower(WIFI_POWER_15dBm);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
@@ -87,9 +142,12 @@ void setup() {
     }
   }
 
-  // 3. ตั้งค่า Firebase
+  // 3. ตั้งค่า Firebase (ลด timeout และ response buffer เพื่อให้ตอบสนองเร็วขึ้น)
   config.api_key = API_KEY;
   config.database_url = DATABASE_URL;
+  config.timeout.socketConnection = 3000;
+  config.timeout.serverResponse = 3000;
+  fbdo.setResponseSize(1024);
 
   // ล็อกอินแบบ Anonymous (ต้องเปิด Anonymous Sign-in ใน Firebase Authentication)
   if (Firebase.signUp(&config, &auth, "", "")) {
@@ -103,70 +161,100 @@ void setup() {
   Firebase.begin(&config, &auth);
   Firebase.reconnectWiFi(true);
 
+  // 4. สร้าง Queue ขนาด 1 ช่อง (เก็บเฉพาะค่าล่าสุดเสมอ) และสร้าง Task สำหรับส่ง Firebase
+  firebaseQueue = xQueueCreate(1, sizeof(FirebasePayload));
+  xTaskCreatePinnedToCore(
+    firebaseTask,   // ฟังก์ชัน Task
+    "FirebaseTask", // ชื่อ Task
+    10240,          // Stack size (เผื่อ TLS/SSL)
+    NULL,
+    1,              // Priority
+    NULL,
+    1               // รันบน Core 1 (ปล่อย Core 0 ให้ Wi-Fi/ESP-NOW ทำงานเต็มที่)
+  );
+
   Serial.println("System Initialized: Reading PIR, LDR, DHT11 & Sending to ESP-NOW + Firebase...");
   Serial.println("------------------------------------------------------------------");
 }
 
 void loop() {
+  unsigned long currentMillis = millis();
   int pirState = digitalRead(PIR_PIN);
 
-  unsigned long currentMillis = millis();
-  if (currentMillis - previousMillis >= interval) {
-    previousMillis = currentMillis;
+  // ตรวจสอบว่าสถานะ PIR เปลี่ยนแปลงหรือไม่ (พร้อม cooldown กันส่งรัวเกินไป)
+  bool pirChanged = false;
+  if (lastPirState == -1) {
+    lastPirState = pirState;
+  } else if (pirState != lastPirState &&
+             (currentMillis - lastPirTriggerMillis >= pirCooldownMs)) {
+    pirChanged = true;
+    lastPirTriggerMillis = currentMillis;
+    lastPirState = pirState;
+  }
 
-    // คำนวณค่าแสง
-    int ldrRaw = analogRead(LDR_PIN);
-    int ldrInverted = 4095 - ldrRaw;
-    float lightPercent = (ldrInverted / 4095.0) * 100.0;
-
-    // อ่านค่าความชื้นและอุณหภูมิ
-    float humidity = dht.readHumidity();
-    float temperature = dht.readTemperature();
-
-    if (isnan(humidity) || isnan(temperature)) {
-      Serial.println("[ERROR] Failed to read from DHT11 sensor!");
-      return;
-    }
-
-    // แสดงผลออกทาง Serial Monitor
-    Serial.printf("PIR: %s | LDR: %d (%.1f%%) | Temp: %.2f °C | Humidity: %.2f %%\n",
-                  (pirState == HIGH ? "DETECTED" : "CLEAR"),
-                  ldrInverted,
-                  lightPercent,
-                  temperature,
-                  humidity);
-
-    // ส่งข้อมูลผ่าน ESP-NOW ไปยัง Node 2
-    Node1Packet pkt;
-    pkt.pir = pirState;
-    pkt.ldr_percent = round(lightPercent * 10) / 10.0f;
-    pkt.temp = round(temperature * 100) / 100.0f;
-    pkt.hum = round(humidity * 100) / 100.0f;
-
-    esp_err_t espNowRes = esp_now_send(node2MacAddress, (uint8_t *)&pkt, sizeof(pkt));
-    if (espNowRes == ESP_OK) {
-      Serial.println(" -> [ESP-NOW] Sent to Node 2!");
+  // 1. อ่าน DHT11 ทุกๆ 2 วินาที (ตามขีดจำกัดของเซนเซอร์) และเก็บค่าล่าสุดที่ใช้ได้ไว้
+  if (firstDhtRead || (currentMillis - previousDhtMillis >= dhtInterval)) {
+    firstDhtRead = false;
+    previousDhtMillis = currentMillis;
+    float h = dht.readHumidity();
+    float t = dht.readTemperature();
+    if (!isnan(h) && !isnan(t)) {
+      lastHum = h;
+      lastTemp = t;
     } else {
-      Serial.printf(" -> [ESP-NOW ERROR] code=%d\n", espNowRes);
-    }
-
-    // ส่งข้อมูลขึ้น Firebase Realtime Database (ทุกๆ 5 วินาที แบบ Async ไม่ต้องรออ่าน payload กลับ)
-    if (WiFi.status() == WL_CONNECTED && Firebase.ready() && signupOK &&
-        (currentMillis - previousFirebaseMillis >= firebaseInterval)) {
-      previousFirebaseMillis = currentMillis;
-
-      FirebaseJson json;
-      json.set("pir", pirState);
-      json.set("ldr_raw", ldrInverted);
-      json.set("ldr_percent", round(lightPercent * 10) / 10.0);
-      json.set("temp", round(temperature * 100) / 100.0);
-      json.set("hum", round(humidity * 100) / 100.0);
-
-      if (Firebase.RTDB.setJSONAsync(&fbdo, "/live_status/Node_01", &json)) {
-        Serial.println(" -> [Firebase] Data sent successfully!");
-      } else {
-        Serial.printf(" -> [Firebase ERROR] %s\n", fbdo.errorReason().c_str());
-      }
+      Serial.println("[WARN] Failed to read from DHT11, using last valid values.");
     }
   }
+
+  bool timeForEspNow = (currentMillis - previousEspNowMillis >= espNowInterval);
+  bool timeForFirebase = (currentMillis - previousFirebaseMillis >= firebaseInterval);
+
+  if (pirChanged || timeForEspNow || timeForFirebase) {
+    // อ่านค่าแสงล่าสุด
+    int ldrRaw = analogRead(LDR_PIN);
+    int ldrInverted = 4095 - ldrRaw;
+    float lightPercent = (ldrInverted / 4095.0f) * 100.0f;
+
+    // 2. ส่งข้อมูลผ่าน ESP-NOW ไปยัง Node 2 (ทุก 2 วินาที หรือทันทีเมื่อ PIR เปลี่ยน)
+    if (pirChanged || timeForEspNow) {
+      previousEspNowMillis = currentMillis;
+
+      Serial.printf("PIR: %s | LDR: %d (%.1f%%) | Temp: %.2f °C | Humidity: %.2f %%\n",
+                    (pirState == HIGH ? "DETECTED" : "CLEAR"),
+                    ldrInverted,
+                    lightPercent,
+                    lastTemp,
+                    lastHum);
+
+      Node1Packet pkt;
+      pkt.pir = pirState;
+      pkt.ldr_percent = round(lightPercent * 10) / 10.0f;
+      pkt.temp = round(lastTemp * 100) / 100.0f;
+      pkt.hum = round(lastHum * 100) / 100.0f;
+
+      esp_err_t espNowRes = esp_now_send(node2MacAddress, (uint8_t *)&pkt, sizeof(pkt));
+      if (espNowRes == ESP_OK) {
+        Serial.println(" -> [ESP-NOW] Sent to Node 2!");
+      } else {
+        Serial.printf(" -> [ESP-NOW ERROR] code=%d\n", espNowRes);
+      }
+    }
+
+    // 3. ส่งข้อมูลเข้าคิว Firebase (ทุก 1 วินาที หรือทันทีเมื่อ PIR เปลี่ยน) โดยไม่บล็อก loop
+    if ((pirChanged || timeForFirebase) && firebaseQueue != nullptr) {
+      previousFirebaseMillis = currentMillis;
+
+      FirebasePayload payload;
+      payload.pir = pirState;
+      payload.ldr_raw = ldrInverted;
+      payload.ldr_percent = lightPercent;
+      payload.temp = lastTemp;
+      payload.hum = lastHum;
+
+      // xQueueOverwrite จะเขียนทับค่าเก่าด้วยค่าล่าสุดเสมอ ป้องกันคิวค้าง/แรมเต็ม
+      xQueueOverwrite(firebaseQueue, &payload);
+    }
+  }
+
+  delay(10); // พัก CPU สั้นๆ เพื่อให้ Task อื่นและ Watchdog ทำงานได้ราบรื่น
 }
